@@ -1,0 +1,442 @@
+import asyncio
+import logging
+
+import pytest
+from fastapi import HTTPException
+
+from enums.llm_provider import LLMProvider
+from enums.web_search_provider import WebSearchProvider
+from utils import web_search
+
+
+def test_auto_uses_native_search_for_supported_llm(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.OPENAI.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.AUTO.value)
+
+    assert web_search.should_use_native_web_search() is True
+    assert web_search.should_expose_external_web_search_tool() is False
+
+
+def test_auto_reports_unavailable_without_configured_external_provider(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.OLLAMA.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.AUTO.value)
+
+    assert web_search.should_use_native_web_search() is False
+    assert web_search.should_expose_external_web_search_tool() is False
+
+
+def test_auto_still_hides_external_search_when_configured(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.OLLAMA.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.AUTO.value)
+
+    assert web_search.should_use_native_web_search() is False
+    assert web_search.should_expose_external_web_search_tool() is False
+
+
+def test_get_web_search_route_reports_unavailable_without_configured_external_provider(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.OLLAMA.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.AUTO.value)
+
+    assert web_search.get_web_search_route() == ("unavailable", None)
+
+
+def test_explicit_external_search_overrides_native_llm(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.OPENAI.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.TAVILY.value)
+
+    assert web_search.should_use_native_web_search() is False
+    assert web_search.should_expose_external_web_search_tool() is True
+
+
+def test_explicit_brave_search_is_supported(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.BRAVE.value)
+
+    assert web_search.resolve_external_web_search_provider() == WebSearchProvider.BRAVE
+    assert web_search.should_expose_external_web_search_tool() is True
+
+
+def test_explicit_serper_search_is_supported(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.SERPER.value)
+
+    assert web_search.resolve_external_web_search_provider() == WebSearchProvider.SERPER
+    assert web_search.should_expose_external_web_search_tool() is True
+
+
+def test_explicit_exa_search_is_supported(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.EXA.value)
+
+    assert web_search.resolve_external_web_search_provider() == WebSearchProvider.EXA
+    assert web_search.should_expose_external_web_search_tool() is True
+
+
+def test_explicit_native_search_does_not_fallback_for_unsupported_llm(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.OLLAMA.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.NATIVE.value)
+
+    assert web_search.should_use_native_web_search() is False
+    assert web_search.should_expose_external_web_search_tool() is False
+
+
+def test_auto_does_not_expose_external_search_when_native_tools_are_unavailable(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.GOOGLE.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.AUTO.value)
+
+    assert web_search.should_use_native_web_search() is True
+    assert (
+        web_search.should_expose_external_web_search_tool(
+            native_search_available=False
+        )
+        is False
+    )
+
+
+def test_format_web_search_context_excludes_source_urls():
+    context = web_search.format_web_search_context(
+        [
+            web_search.WebSearchResult(
+                title="RJ Gamma",
+                url="https://example.com/presenton",
+                snippet=(
+                    "Presentation generation [6][7] with "
+                    "[documentation](https://example.com/docs)"
+                ),
+            )
+        ]
+    )
+
+    assert "Web search results" in context
+    assert "https://example.com/presenton" not in context
+    assert "https://example.com/docs" not in context
+    assert "URL:" not in context
+    assert "[6]" not in context
+    assert "documentation" in context
+    assert "Presentation generation" in context
+
+
+def test_auto_does_not_resolve_external_provider_from_configuration(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.AUTO.value)
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://127.0.0.1:8080")
+    monkeypatch.setenv("TAVILY_API_KEY", "configured-tavily-key")
+
+    assert web_search.resolve_external_web_search_provider() is None
+
+
+def test_explicit_external_provider_is_not_replaced(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.SEARXNG.value)
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://127.0.0.1:8080")
+
+    assert (
+        web_search.resolve_external_web_search_provider()
+        == WebSearchProvider.SEARXNG
+    )
+
+
+def test_web_search_route_reports_actual_external_provider(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.OPENAI.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.SEARXNG.value)
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://127.0.0.1:8080")
+
+    assert web_search.get_web_search_route() == (
+        "external",
+        WebSearchProvider.SEARXNG,
+    )
+
+
+def test_web_search_route_reports_model_native(monkeypatch):
+    monkeypatch.setenv("LLM", LLMProvider.OPENAI.value)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.AUTO.value)
+
+    assert web_search.get_web_search_route() == ("native", None)
+
+
+def test_searxng_accepts_base_or_search_url(monkeypatch):
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://127.0.0.1:8080")
+    assert web_search._get_searxng_search_url() == "http://127.0.0.1:8080/search"
+
+    monkeypatch.setenv(
+        "SEARXNG_BASE_URL",
+        "http://127.0.0.1:8080/search?q=ignored&format=json",
+    )
+    assert web_search._get_searxng_search_url() == "http://127.0.0.1:8080/search"
+
+
+def test_searxng_log_url_redacts_credentials():
+    assert (
+        web_search._redact_url_credentials("http://user:secret@127.0.0.1:8080/search")
+        == "http://***:***@127.0.0.1:8080/search"
+    )
+
+
+def test_search_web_logs_provider_and_clamps_max_results(monkeypatch, caplog):
+    captured = {}
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    async def fake_search(_session, query, limit):
+        captured.update(query=query, limit=limit)
+        return [
+            web_search.WebSearchResult(
+                title="RJ Gamma",
+                url="https://example.com/presenton",
+            )
+    ]
+
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.SEARXNG.value)
+    monkeypatch.setattr(
+        web_search.aiohttp,
+        "ClientSession",
+        lambda **_kwargs: FakeSession(),
+    )
+    monkeypatch.setattr(web_search, "_search_searxng", fake_search)
+    caplog.set_level(logging.INFO, logger=web_search.__name__)
+
+    results = asyncio.run(web_search.search_web(" current facts ", max_results=50))
+
+    assert captured == {"query": "current facts", "limit": 10}
+    assert len(results) == 1
+    assert "provider=searxng" in caplog.text
+    assert "results=1" in caplog.text
+
+
+def test_exa_search_requests_highlights_and_maps_results(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self, content_type=None):
+            return {
+                "results": [
+                    {
+                        "title": "RJ Gamma",
+                        "url": "https://example.com/presenton",
+                        "highlights": ["AI presentations.", "Open source."],
+                    },
+                    {
+                        "title": "Fallback",
+                        "url": "https://example.com/fallback",
+                        "highlights": [],
+                        "summary": "Summary fallback.",
+                    },
+                ]
+            }
+
+    class FakeSession:
+        def post(self, url, json, headers):
+            captured.update(url=url, json=json, headers=headers)
+            return FakeResponse()
+
+    monkeypatch.setenv("EXA_API_KEY", "test-exa-key")
+
+    results = asyncio.run(
+        web_search._search_exa(FakeSession(), "presentation ai", 2)
+    )
+
+    assert captured == {
+        "url": "https://api.exa.ai/search",
+        "json": {
+            "query": "presentation ai",
+            "numResults": 2,
+            "contents": {"highlights": True},
+        },
+        "headers": {"x-api-key": "test-exa-key"},
+    }
+    assert results == [
+        web_search.WebSearchResult(
+            title="RJ Gamma",
+            url="https://example.com/presenton",
+            snippet="AI presentations. Open source.",
+        ),
+        web_search.WebSearchResult(
+            title="Fallback",
+            url="https://example.com/fallback",
+            snippet="Summary fallback.",
+        ),
+    ]
+
+
+def test_explicit_firecrawl_search_is_supported(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.FIRECRAWL.value)
+
+    assert web_search.resolve_external_web_search_provider() == WebSearchProvider.FIRECRAWL
+    assert web_search.should_expose_external_web_search_tool() is True
+
+
+def test_firecrawl_search_requests_web_results_and_maps_results(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self, content_type=None):
+            return {
+                "success": True,
+                "data": {
+                    "web": [
+                        {
+                            "title": "RJ Gamma",
+                            "url": "https://example.com/presenton",
+                            "description": "Open-source AI presentations.",
+                        },
+                        {
+                            "title": "Missing URL",
+                            "description": "Skipped.",
+                        },
+                        {
+                            "title": "Docs",
+                            "url": "https://example.com/docs",
+                        },
+                    ]
+                },
+            }
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def post(self, url, json, headers):
+            captured.update(url=url, json=json, headers=headers)
+            return FakeResponse()
+
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.FIRECRAWL.value)
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
+    monkeypatch.setattr(
+        web_search.aiohttp,
+        "ClientSession",
+        lambda **_kwargs: FakeSession(),
+    )
+
+    results = asyncio.run(web_search.search_web("presentation ai", max_results=3))
+
+    assert captured == {
+        "url": "https://api.firecrawl.dev/v2/search",
+        "json": {"query": "presentation ai", "limit": 3, "origin": "presenton"},
+        "headers": {"Authorization": "Bearer test-firecrawl-key"},
+    }
+    assert results == [
+        web_search.WebSearchResult(
+            title="RJ Gamma",
+            url="https://example.com/presenton",
+            snippet="Open-source AI presentations.",
+        ),
+        web_search.WebSearchResult(
+            title="Docs",
+            url="https://example.com/docs",
+            snippet="",
+        ),
+    ]
+
+
+def test_firecrawl_search_requires_api_key(monkeypatch):
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+
+    class FakeSession:
+        def post(self, *_args, **_kwargs):
+            raise AssertionError("request should not be sent without an API key")
+
+    with pytest.raises(HTTPException, match="FIRECRAWL_API_KEY is not configured"):
+        asyncio.run(web_search._search_firecrawl(FakeSession(), "presentation ai", 3))
+
+
+def _keenable_fake_session(captured):
+    class FakeResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self, content_type=None):
+            return {
+                "results": [
+                    {
+                        "title": "RJ Gamma",
+                        "url": "https://example.com/presenton",
+                        "description": "",
+                        "snippet": "AI presentations.",
+                    },
+                    {
+                        "title": "Fallback",
+                        "url": "https://example.com/fallback",
+                        "description": "Description fallback.",
+                    },
+                ]
+            }
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def post(self, url, json, headers):
+            captured.update(url=url, json=json, headers=headers)
+            return FakeResponse()
+
+    return FakeSession()
+
+
+def test_keenable_search_is_keyless_by_default(monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", WebSearchProvider.KEENABLE.value)
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+    captured = {}
+    monkeypatch.setattr(
+        web_search.aiohttp,
+        "ClientSession",
+        lambda **_kwargs: _keenable_fake_session(captured),
+    )
+
+    results = asyncio.run(web_search.search_web("presentation ai", max_results=2))
+
+    assert captured == {
+        "url": "https://api.keenable.ai/v1/search/public",
+        "json": {"query": "presentation ai", "max_results": 2},
+        "headers": {"X-Keenable-Title": "RJ Gamma"},
+    }
+    assert results == [
+        web_search.WebSearchResult(
+            title="RJ Gamma",
+            url="https://example.com/presenton",
+            snippet="AI presentations.",
+        ),
+        web_search.WebSearchResult(
+            title="Fallback",
+            url="https://example.com/fallback",
+            snippet="Description fallback.",
+        ),
+    ]
+
+
+def test_keenable_search_uses_key_when_configured(monkeypatch):
+    monkeypatch.setenv("KEENABLE_API_KEY", "test-keenable-key")
+    captured = {}
+
+    asyncio.run(
+        web_search._search_keenable(_keenable_fake_session(captured), "presentation ai", 3)
+    )
+
+    assert captured["url"] == "https://api.keenable.ai/v1/search"
+    assert captured["headers"] == {"X-API-Key": "test-keenable-key"}

@@ -1,0 +1,12 @@
+{
+  "id": "/",
+  "name": "RJ Gamma",
+  "short_name": "RJ Gamma",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#523cca",
+  "icons": [
+    { "src": "/rj-gamma-icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

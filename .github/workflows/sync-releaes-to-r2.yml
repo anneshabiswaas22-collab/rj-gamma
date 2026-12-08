@@ -1,0 +1,79 @@
+name: Upload Release to R2
+
+on:
+  release:
+    types: [published]
+  # Re-sync a release whose automatic run was missed or failed.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Electron release tag to sync (e.g. electron-v0.9.12-beta)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    # Only Electron releases carry desktop installers; Docker `v*` releases have none.
+    if: github.repository == 'anneshabiswaas22-collab/rj-gamma' && github.event_name == 'workflow_dispatch' && startsWith(github.event.release.tag_name || inputs.tag, 'electron-v')
+    runs-on: ubuntu-latest
+    env:
+      R2_ACCESS_KEY: ${{ secrets.R2_ACCESS_KEY }}
+      R2_SECRET_KEY: ${{ secrets.R2_SECRET_KEY }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+    environment: sync_r2
+
+    steps:
+      - name: Checkout code
+        if: env.R2_ACCESS_KEY != '' && env.R2_SECRET_KEY != '' && env.R2_ACCOUNT_ID != ''
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Download release assets
+        if: env.R2_ACCESS_KEY != '' && env.R2_SECRET_KEY != '' && env.R2_ACCOUNT_ID != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir assets
+          gh release download "$RELEASE_TAG" --dir assets --pattern '*.deb' --pattern '*.dmg' --pattern '*.exe' --pattern '*.AppImage'
+          echo "Downloaded files:"
+          ls -lh assets/
+
+      - name: Extract version from filename
+        if: env.R2_ACCESS_KEY != '' && env.R2_SECRET_KEY != '' && env.R2_ACCOUNT_ID != ''
+        run: |
+          FILE=$(ls assets/ | head -n 1)
+          VERSION=$(echo "$FILE" | sed -E 's/^RJ-Gamma-(.+)\.(deb|dmg|exe|AppImage)$/\1/')
+          echo "Extracted version: $VERSION"
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+
+      # 4. Install rclone
+      - name: Install rclone
+        if: env.R2_ACCESS_KEY != '' && env.R2_SECRET_KEY != '' && env.R2_ACCOUNT_ID != ''
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+
+      # 5. Configure R2
+      - name: Configure R2
+        if: env.R2_ACCESS_KEY != '' && env.R2_SECRET_KEY != '' && env.R2_ACCOUNT_ID != ''
+        run: |
+          mkdir -p ~/.config/rclone
+          cat <<EOF > ~/.config/rclone/rclone.conf
+          [r2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = $R2_ACCESS_KEY
+          secret_access_key = $R2_SECRET_KEY
+          endpoint = https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com
+          EOF
+
+      # 6. Upload to R2 (FINAL STEP)
+      - name: Upload files to R2
+        if: env.R2_ACCESS_KEY != '' && env.R2_SECRET_KEY != '' && env.R2_ACCOUNT_ID != ''
+        run: |
+          rclone copy assets r2:rj-gamma-desktop/${{ env.VERSION }} --progress --transfers=8

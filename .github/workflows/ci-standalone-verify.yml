@@ -1,0 +1,40 @@
+name: Verify standalone source
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - name: Check checkout and portable paths
+        shell: bash
+        run: |
+          git lfs fsck
+          git lfs ls-files --long > "$RUNNER_TEMP/lfs-files"
+          if grep -E '^[a-f0-9]+ - ' "$RUNNER_TEMP/lfs-files"; then exit 1; fi
+          if git grep -I -l -F "version https://git-lfs.github.com/spec/v1" \
+            -- . ':!.github/workflows/ci-standalone-verify.yml'; then exit 1; fi
+          if git ls-files -s | awk '$1 == "160000" { print; found=1 } END { exit !found }'; then exit 1; fi
+          test -z "$(find . -mindepth 2 -name .git -print -quit)"
+          test -z "$(find . -name .gitmodules -print -quit)"
+          if git grep -I -n -E '(^|[[:space:]"=])/(tmp|workspace)/'; then exit 1; fi
+      - name: Check vendored artifacts and local install wiring
+        shell: bash
+        run: |
+          test -s vendor/presenton-export/presenton-export-core-opensource-1.0.51.tgz
+          test -s vendor/wheels/en_core_web_sm-3.8.0-py3-none-any.whl
+          sed -nE '/^[0-9a-f]{64}  /p' vendor/MANIFEST.md | (cd vendor && sha256sum --strict --check)
+          if grep -nE 'github\.com/(presenton/presenton-export|explosion/spacy-models)' \
+            Dockerfile Dockerfile.dev scripts/sync-presentation-export.cjs \
+            electron/scripts/sync-export-runtime.cjs electron/scripts/ensure-spacy-model.cjs; then exit 1; fi
+      - name: Validate Docker Compose
+        run: docker compose config --quiet

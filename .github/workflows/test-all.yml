@@ -1,0 +1,128 @@
+name: Test All Applications
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+
+jobs:
+  test-repository-tools:
+    name: Test repository tooling
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run repository tests
+        run: npm test
+
+      - name: Install presentation export runtime
+        run: npm run sync:presentation-export
+
+      - name: Verify presentation export runtime
+        run: npm run check:presentation-export
+
+  test-fastapi:
+    name: Test FastAPI
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: servers/fastapi
+    env:
+      DISABLE_ANONYMOUS_TELEMETRY: "true"
+      MEM0_TELEMETRY: "false"
+      DISABLE_IMAGE_GENERATION: "true"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: servers/fastapi/uv.lock
+
+      - name: Install locked dependencies
+        run: |
+          uv sync --locked --dev
+          uv pip install --no-deps ../../vendor/wheels/en_core_web_sm-3.8.0-py3-none-any.whl
+
+      - name: Run all pytest tests
+        env:
+          APP_DATA_DIRECTORY: ${{ runner.temp }}/rj-gamma-app-data
+          TEMP_DIRECTORY: ${{ runner.temp }}/rj-gamma-temp
+          DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/rj-gamma-test.db
+        run: uv run --locked python -m pytest --verbose --tb=short
+
+  test-nextjs:
+    name: Test Next.js
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: servers/nextjs
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: servers/nextjs/package-lock.json
+
+      # Match Docker: npm 10 misinterprets the frontend lockfile's range overrides.
+      - name: Install pinned npm
+        run: npm install --global npm@11.16.0
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Node.js tests
+        run: npm test
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Type-check application
+        run: npm exec -- next typegen && npm exec -- tsc --noEmit --incremental false
+
+      - name: Build application
+        env:
+          NEXT_PUBLIC_FAST_API: http://localhost:8000
+          NEXT_PUBLIC_URL: http://localhost:3000
+        run: npm run build
+
+      - name: Run Cypress component tests
+        run: npx cypress run --component --browser electron

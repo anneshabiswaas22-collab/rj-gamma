@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 232 56" role="img" aria-label="RJ Gamma">
+  <rect width="56" height="56" rx="12" fill="#523cca"/>
+  <path d="M14 42V15h11a7 7 0 0 1 0 14H14m9 0 9 13m10-27v20a7 7 0 0 1-7 7" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="70" y="37" font-family="system-ui, sans-serif" font-weight="700" font-size="28" fill="#211748">RJ Gamma</text>
+</svg>
