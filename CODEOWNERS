@@ -1,0 +1,8 @@
+# Protected governance, CI, security, and contributor standard paths
+/.github/workflows/ @anneshabiswaas22-collab
+/scripts/ci/ @anneshabiswaas22-collab
+/ci/ @anneshabiswaas22-collab
+/docs/engineering/ @anneshabiswaas22-collab
+/servers/fastapi/api/v2/rj_gamma_auth.py @anneshabiswaas22-collab
+/AGENTS.md @anneshabiswaas22-collab
+/CONTRIBUTING.md @anneshabiswaas22-collab
