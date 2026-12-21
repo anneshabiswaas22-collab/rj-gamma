@@ -185,3 +185,33 @@ def test_f01_negative_auth_idor_cycles_ssrf_conflict_degraded_and_delete(tmp_pat
     # Cascading delete prevents resurrection
     assert client.delete(f"{BASE}/{kit_id}", headers={"Authorization": f"Bearer {tok_a_admin}"}).status_code == 200
     assert client.get(f"{BASE}/{kit_id}", headers={"Authorization": f"Bearer {tok_a_admin}"}).status_code == 404
+
+
+def test_f01_theme_export_contract_and_tenant_scope(tmp_path) -> None:
+    client = _make_client(tmp_path)
+    owner = issue_signed_bearer_token(actor_id="owner", tenant_id="export-a", roles=["admin"])
+    viewer = issue_signed_bearer_token(actor_id="viewer", tenant_id="export-a", roles=["viewer"])
+    other = issue_signed_bearer_token(actor_id="other", tenant_id="export-b", roles=["viewer"])
+    created = client.post(
+        BASE,
+        json={"spec": _valid_spec(), "target_status": "COMPILED"},
+        headers={"Authorization": f"Bearer {owner}", "Idempotency-Key": "export-contract"},
+    )
+    assert created.status_code == 201, created.text
+    kit_id = created.json()["resource_id"]
+    url = f"{BASE}/{kit_id}/theme-export"
+
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers={"Authorization": f"Bearer {other}"}).status_code == 404
+    headers = {"Authorization": f"Bearer {viewer}"}
+    artifact = client.get(url, headers=headers)
+    assert artifact.status_code == 200, artifact.text
+    payload = artifact.json()
+    assert payload["kit_id"] == kit_id
+    assert payload["schema_version"] == "1.0.0"
+    assert payload["tokens"]["typography"] == {"heading_font": "Source Serif 4", "body_font": "Inter"}
+    assert "--rj-brand-font: Source Serif 4;" in payload["css_variables"]
+    assert artifact.headers["cache-control"] == "no-store"
+    assert artifact.headers["x-artifact-sha256"] == payload["sha256"]
+    assert len(payload["sha256"]) == 64
+    assert client.get(url, headers=headers).json() == payload

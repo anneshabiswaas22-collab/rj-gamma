@@ -281,6 +281,53 @@ export function BrandLockedThemeKitPanel({
     }
   };
 
+  const handleDownloadTheme = async (kit: BrandKitRecord) => {
+    setBusyId(kit.resource_id);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(
+        `${baseUrl}${ENDPOINT_SLUG}/${encodeURIComponent(kit.resource_id)}/theme-export`,
+        { headers: buildHeaders(authToken, apiKey), cache: "no-store" },
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as ApiErrorBody | null;
+        throw new Error(body?.message || `Theme export failed (HTTP ${res.status})`);
+      }
+      const artifact = await res.json();
+      if (
+        artifact?.kit_id !== kit.resource_id ||
+        artifact.schema_version !== "1.0.0" ||
+        typeof artifact.css_variables !== "string" ||
+        !artifact.tokens ||
+        typeof artifact.tokens !== "object" ||
+        Array.isArray(artifact.tokens) ||
+        typeof artifact.sha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(artifact.sha256)
+      ) {
+        throw new Error("The server returned an invalid theme export.");
+      }
+
+      const file = new Blob([JSON.stringify(artifact, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      try {
+        link.href = url;
+        link.download = `brand-theme-${kit.resource_id.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`;
+        document.body.appendChild(link);
+        link.click();
+      } finally {
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      setNotice(`Downloaded theme export for ${kit.spec.kit_name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to download the theme export");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleExportStream = async (kit: BrandKitRecord) => {
     setBusyId(kit.resource_id);
     setError(null);
@@ -562,6 +609,15 @@ export function BrandLockedThemeKitPanel({
                     className="rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
                   >
                     Transition to {target}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleDownloadTheme(kit)}
+                    aria-label={`Download theme for ${kit.spec.kit_name}`}
+                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Download theme
                   </button>
                   <button
                     type="button"
