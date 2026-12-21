@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS rj_gamma_core_f01_state_f01 (
     updated_at VARCHAR(64) NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_r30_f01_tenant_idem
+    ON rj_gamma_core_f01_state_f01 (tenant_id, idempotency_key);
+
 CREATE INDEX IF NOT EXISTS ix_rj_gamma_core_f01_state_f01_tenant_id
     ON rj_gamma_core_f01_state_f01 (tenant_id);
 

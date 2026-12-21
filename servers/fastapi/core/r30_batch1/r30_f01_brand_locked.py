@@ -15,12 +15,14 @@ from enum import Enum
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from core.r30_batch1.r30_runtime_controls import get_validated_signing_secret
 from models.sql.r30_f01_brand_locked import (
     RjGammaCoreF01Checkpoint,
     RjGammaCoreF01State,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlmodel import SQLModel
 
@@ -31,7 +33,6 @@ EVENT_TYPE: Literal["com.atelier.r30.brand_locked_slide_theme_master_kit.v1"] = 
 GENESIS_CHECKSUM = "0" * 64
 _HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _FORBIDDEN_HOSTS = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal", "metadata"})
-from core.r30_batch1.r30_runtime_controls import get_validated_signing_secret
 
 
 class StateStatus(str, Enum):
@@ -277,22 +278,23 @@ class BrandLockedProductionService:
         spec_dict = req.spec.model_dump(mode="json")
         payload_hash = hashlib.sha256(_canonical_json(spec_dict).encode()).hexdigest()
 
-        existing = (
-            await session.execute(
-                select(RjGammaCoreF01State).where(
-                    RjGammaCoreF01State.tenant_id == tenant_id,
-                    RjGammaCoreF01State.idempotency_key == idempotency_key,
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is not None:
-            if not hmac.compare_digest(existing.payload_hash, payload_hash):
+        lookup = select(RjGammaCoreF01State).where(
+            RjGammaCoreF01State.tenant_id == tenant_id,
+            RjGammaCoreF01State.idempotency_key == idempotency_key,
+        )
+
+        def replay(row: RjGammaCoreF01State) -> tuple[dict[str, Any], bool]:
+            if not hmac.compare_digest(row.payload_hash, payload_hash):
                 raise F01DomainError(
                     "R30_IDEMPOTENCY_CONFLICT",
                     "Idempotency-Key reused with a conflicting payload hash.",
                     409,
                 )
-            return self._serialize(existing, latency_ms=(time.perf_counter() - started) * 1000.0), False
+            return self._serialize(row, latency_ms=(time.perf_counter() - started) * 1000.0), False
+
+        existing = (await session.execute(lookup)).scalar_one_or_none()
+        if existing is not None:
+            return replay(existing)
 
         ast_metrics = validate_ast_dag_kahn(req.spec.deck_ast)
         wcag_results = validate_wcag_palette(req.spec)
@@ -341,11 +343,18 @@ class BrandLockedProductionService:
             checksum=checksum,
             timestamp=now,
         )
+        result = self._serialize(row, latency_ms=(time.perf_counter() - started) * 1000.0)
         session.add(row)
         session.add(ckpt)
-        await session.commit()
-        await session.refresh(row)
-        return self._serialize(row, latency_ms=(time.perf_counter() - started) * 1000.0), True
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            winner = (await session.execute(lookup)).scalar_one_or_none()
+            if winner is None:
+                raise
+            return replay(winner)
+        return result, True
 
     async def get_kit(self, *, session: AsyncSession, tenant_id: str, kit_id: str) -> dict[str, Any]:
         started = time.perf_counter()
@@ -415,26 +424,43 @@ class BrandLockedProductionService:
             checksum=new_checksum,
             timestamp=now,
         )
-        row.status = req.target_status.value
-        row.version += 1
-        row.audit_checksum = new_checksum
-        row.updated_at = now
-        session.add(ckpt)
-        session.add(row)
-        await session.commit()
+        updated = await session.execute(
+            update(RjGammaCoreF01State)
+            .where(
+                RjGammaCoreF01State.id == kit_id,
+                RjGammaCoreF01State.tenant_id == tenant_id,
+                RjGammaCoreF01State.version == req.expected_version,
+            )
+            .values(
+                status=req.target_status.value,
+                version=req.expected_version + 1,
+                audit_checksum=new_checksum,
+                updated_at=now,
+            )
+        )
+        if updated.rowcount != 1:
+            await session.rollback()
+            raise F01DomainError(
+                "R30_VERSION_CONFLICT",
+                "The kit changed while applying this transition. Reload before retrying.",
+                409,
+            )
         await session.refresh(row)
-        return self._serialize(row, latency_ms=(time.perf_counter() - started) * 1000.0)
+        result = self._serialize(row, latency_ms=(time.perf_counter() - started) * 1000.0)
+        session.add(ckpt)
+        await session.commit()
+        return result
 
     async def delete_kit_cascading(self, *, session: AsyncSession, tenant_id: str, kit_id: str) -> dict[str, Any]:
-        row = (
-            await session.execute(
-                select(RjGammaCoreF01State).where(
-                    RjGammaCoreF01State.id == kit_id,
-                    RjGammaCoreF01State.tenant_id == tenant_id,
-                )
+        # Acquire the write on the same state row as transition_kit before removing its checkpoints.
+        deleted = await session.execute(
+            delete(RjGammaCoreF01State).where(
+                RjGammaCoreF01State.id == kit_id,
+                RjGammaCoreF01State.tenant_id == tenant_id,
             )
-        ).scalar_one_or_none()
-        if row is None:
+        )
+        if deleted.rowcount != 1:
+            await session.rollback()
             raise F01DomainError("R30_NOT_FOUND", f"Brand kit '{kit_id}' not found.", 404)
         await session.execute(
             delete(RjGammaCoreF01Checkpoint).where(
@@ -442,7 +468,6 @@ class BrandLockedProductionService:
                 RjGammaCoreF01Checkpoint.tenant_id == tenant_id,
             )
         )
-        await session.delete(row)
         await session.commit()
         return {"deleted": True, "resource_id": kit_id, "tenant_id": tenant_id}
 

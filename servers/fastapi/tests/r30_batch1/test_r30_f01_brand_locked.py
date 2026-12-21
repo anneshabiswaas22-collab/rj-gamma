@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from pathlib import Path
 from collections.abc import AsyncGenerator
 
 from api.v2.r30_batch1.r30_f01_router import _F01_SERVICE, API_V2_R30_F01_ROUTER
 from api.v2.rj_gamma_auth import issue_signed_bearer_token
-from core.r30_batch1.r30_f01_brand_locked import verify_hmac_audit_checksum
+from core.r30_batch1.r30_f01_brand_locked import (
+    BrandLockedCreateRequest,
+    BrandLockedUpdateRequest,
+    F01DomainError,
+    verify_hmac_audit_checksum,
+)
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from services.database import get_async_session
@@ -215,3 +222,111 @@ def test_f01_theme_export_contract_and_tenant_scope(tmp_path) -> None:
     assert artifact.headers["x-artifact-sha256"] == payload["sha256"]
     assert len(payload["sha256"]) == 64
     assert client.get(url, headers=headers).json() == payload
+
+
+def _apply_f01_sql(db_path: Path) -> None:
+    migration = (
+        Path(__file__).resolve().parents[2]
+        / "alembic/sql/features/r30_f01_migration.sql"
+    ).read_text()
+    with sqlite3.connect(db_path) as database:
+        database.executescript(migration)
+        database.executescript(migration)
+
+
+def _read_barrier_session():
+    """Make both callers see the pre-write state using independent sessions."""
+    ready = asyncio.Event()
+    readers = 0
+
+    class SimultaneousReadSession(AsyncSession):
+        async def execute(self, statement, *args, **kwargs):
+            nonlocal readers
+            result = await super().execute(statement, *args, **kwargs)
+            if getattr(statement, "is_select", False) and readers < 2:
+                readers += 1
+                if readers == 2:
+                    ready.set()
+                await asyncio.wait_for(ready.wait(), timeout=5)
+            return result
+
+    return SimultaneousReadSession
+
+
+def test_f01_simultaneous_creates_share_one_migrated_kit_and_checkpoint(tmp_path) -> None:
+    db_path = tmp_path / "create-race.db"
+    _apply_f01_sql(db_path)
+
+    async def exercise():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        both = async_sessionmaker(engine, class_=_read_barrier_session(), expire_on_commit=False)
+        regular = async_sessionmaker(engine, expire_on_commit=False)
+        request = BrandLockedCreateRequest.model_validate({"spec": _valid_spec()})
+
+        async def create():
+            async with both() as session:
+                return await _F01_SERVICE.create_or_replay(
+                    session=session, tenant_id="race", idempotency_key="same", req=request
+                )
+
+        try:
+            left, right = await asyncio.gather(create(), create())
+            assert sorted([left[1], right[1]]) == [False, True]
+            assert left[0]["resource_id"] == right[0]["resource_id"]
+            async with regular() as session:
+                assert len(await _F01_SERVICE.list_kits(session=session, tenant_id="race")) == 1
+                checkpoints = await _F01_SERVICE.get_checkpoints(
+                    session=session, tenant_id="race", kit_id=left[0]["resource_id"]
+                )
+                assert len(checkpoints) == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_f01_simultaneous_transitions_append_only_one_checkpoint(tmp_path) -> None:
+    db_path = tmp_path / "transition-race.db"
+    _apply_f01_sql(db_path)
+
+    async def exercise():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        both = async_sessionmaker(engine, class_=_read_barrier_session(), expire_on_commit=False)
+        regular = async_sessionmaker(engine, expire_on_commit=False)
+
+        try:
+            async with regular() as session:
+                row, _ = await _F01_SERVICE.create_or_replay(
+                    session=session, tenant_id="race", idempotency_key="initial",
+                    req=BrandLockedCreateRequest.model_validate({"spec": _valid_spec()}),
+                )
+            kit_id = row["resource_id"]
+
+            async def advance():
+                async with both() as session:
+                    try:
+                        return await _F01_SERVICE.transition_kit(
+                            session=session, tenant_id="race", kit_id=kit_id,
+                            req=BrandLockedUpdateRequest.model_validate(
+                                {"expected_version": 1, "target_status": "LOCKED"}
+                            ),
+                        )
+                    except F01DomainError as exc:
+                        return exc
+
+            results = await asyncio.gather(advance(), advance())
+            accepted = [r for r in results if isinstance(r, dict)]
+            conflicts = [r for r in results if isinstance(r, F01DomainError)]
+            assert len(accepted) == len(conflicts) == 1
+            assert accepted[0]["version"] == 2
+            assert conflicts[0].code == "R30_VERSION_CONFLICT"
+            async with regular() as session:
+                checkpoints = await _F01_SERVICE.get_checkpoints(
+                    session=session, tenant_id="race", kit_id=kit_id
+                )
+                assert [c["sequence"] for c in checkpoints] == [1, 2]
+                assert checkpoints[1]["previous_checksum"] == checkpoints[0]["audit_checksum"]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
