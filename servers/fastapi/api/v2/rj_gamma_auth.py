@@ -133,16 +133,13 @@ def verify_signed_bearer_token(token: str) -> AuthenticatedPrincipal:
         raise RjGammaAuthError(401, "UNAUTHENTICATED", "Malformed authentication token.")
 
     encoded_payload, encoded_sig = parts[1], parts[2]
-    expected_sig = hmac.new(
-        _signing_secret(),
-        encoded_payload.encode("ascii"),
-        hashlib.sha256,
-    ).digest()
-
     try:
+        payload_bytes = encoded_payload.encode("ascii")
         actual_sig = _b64url_decode(encoded_sig)
-    except Exception as exc:
-        raise RjGammaAuthError(401, "UNAUTHENTICATED", "Invalid token signature encoding.") from exc
+    except (ValueError, UnicodeError) as exc:
+        raise RjGammaAuthError(401, "UNAUTHENTICATED", "Invalid token encoding.") from exc
+
+    expected_sig = hmac.new(_signing_secret(), payload_bytes, hashlib.sha256).digest()
 
     if not hmac.compare_digest(expected_sig, actual_sig):
         raise RjGammaAuthError(401, "UNAUTHENTICATED", "Invalid authentication signature.")
@@ -152,11 +149,11 @@ def verify_signed_bearer_token(token: str) -> AuthenticatedPrincipal:
     except Exception as exc:
         raise RjGammaAuthError(401, "UNAUTHENTICATED", "Invalid token payload.") from exc
 
-    if payload.get("iss") != "rj-gamma":
+    if not isinstance(payload, dict) or payload.get("iss") != "rj-gamma":
         raise RjGammaAuthError(401, "UNAUTHENTICATED", "Untrusted token issuer.")
 
     exp = payload.get("exp")
-    if not isinstance(exp, int) or exp < int(time.time()):
+    if type(exp) is not int or exp <= int(time.time()):
         raise RjGammaAuthError(401, "UNAUTHENTICATED", "Authentication token expired.")
 
     tenant_id = str(payload.get("tenant_id") or "").strip()

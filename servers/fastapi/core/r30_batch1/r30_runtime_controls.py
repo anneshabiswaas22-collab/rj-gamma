@@ -9,6 +9,7 @@ Provides:
 
 from __future__ import annotations
 
+import math
 import os
 import secrets
 import threading
@@ -79,20 +80,24 @@ class TenantTokenBucketLimiter:
     """Per-tenant adaptive token-bucket rate limiter (strict tenant isolation)."""
 
     def __init__(self, capacity: int = 120, refill_per_second: float = 2.0) -> None:
+        if capacity <= 0 or not math.isfinite(refill_per_second) or refill_per_second <= 0:
+            raise ValueError("Capacity and refill rate must be positive and finite.")
         self.capacity = capacity
         self.refill_per_second = refill_per_second
         self._buckets: dict[str, tuple[float, float]] = {}
         self._lock = threading.Lock()
 
     def check_and_consume(self, tenant_id: str, cost: float = 1.0) -> RateLimitDecision:
-        now = time.monotonic()
+        if not math.isfinite(cost) or cost <= 0:
+            raise ValueError("Rate-limit cost must be positive and finite.")
         with self._lock:
+            now = time.monotonic()
             tokens, last = self._buckets.get(tenant_id, (float(self.capacity), now))
             elapsed = max(0.0, now - last)
             tokens = min(float(self.capacity), tokens + elapsed * self.refill_per_second)
             if tokens < cost:
                 deficit = cost - tokens
-                retry_after = max(1, int((deficit / max(self.refill_per_second, 0.01)) + 0.999))
+                retry_after = max(1, math.ceil(deficit / self.refill_per_second))
                 self._buckets[tenant_id] = (tokens, now)
                 return RateLimitDecision(
                     allowed=False,
@@ -119,16 +124,20 @@ class TenantSlidingWindowCircuitBreaker:
     """Per-tenant sliding-window circuit breaker (default: 5 failures / 30s)."""
 
     def __init__(self, failure_threshold: int = 5, window_seconds: float = 30.0) -> None:
+        if failure_threshold <= 0 or not math.isfinite(window_seconds) or window_seconds <= 0:
+            raise ValueError("Failure threshold and window must be positive and finite.")
         self.failure_threshold = failure_threshold
         self.window_seconds = window_seconds
         self._failures: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
     def _prune(self, tenant_id: str, now: float) -> deque[float]:
-        q = self._failures.setdefault(tenant_id, deque())
+        q = self._failures.get(tenant_id, deque())
         cutoff = now - self.window_seconds
         while q and q[0] < cutoff:
             q.popleft()
+        if not q:
+            self._failures.pop(tenant_id, None)
         return q
 
     def record_failure(self, tenant_id: str, now: float | None = None) -> bool:
@@ -136,6 +145,7 @@ class TenantSlidingWindowCircuitBreaker:
         with self._lock:
             q = self._prune(tenant_id, ts)
             q.append(ts)
+            self._failures[tenant_id] = q
             return len(q) >= self.failure_threshold
 
     def record_success(self, tenant_id: str) -> None:

@@ -24,7 +24,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@ec9f2d5744a09debf3a187a3f9f6705e4d9041cf # v2.10.2
+        uses: step-security/harden-runner@0080882f6c36860b6ba35c610c98ce87d4e2f26f # v2.10.2
         with:
           egress-policy: audit
 
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: "22"
 
@@ -76,7 +76,7 @@ jobs:
           exit 1
 
       - name: Harden Runner
-        uses: step-security/harden-runner@ec9f2d5744a09debf3a187a3f9f6705e4d9041cf # v2.10.2
+        uses: step-security/harden-runner@0080882f6c36860b6ba35c610c98ce87d4e2f26f # v2.10.2
         with:
           egress-policy: audit
 
@@ -91,40 +91,58 @@ jobs:
           python-version: "3.11"
 
       - name: Setup Node.js
-        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: "22"
 
-      - name: Install FastAPI verification dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install fastapi uvicorn sqlmodel aiosqlite greenlet httpx jsonschema cryptography pytest pytest-cov ruff
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: servers/fastapi/uv.lock
 
-      - name: Run Ruff Lint Gate (0 errors, 0 warnings)
-        working-directory: servers/fastapi
-        run: ruff check api/v2/rj_gamma_auth.py api/v2/r30_batch1 api/v2/r30_batch2 api/v2/r30_batch3 api/v2/r30_batch4 api/v2/r30_batch5 api/v2/r30_batch6 api/v2/r30_batch7 api/v2/r30_batch8 api/v2/r30_batch9 api/v2/r30_batch10 api/v2/r30_batch11 api/v2/r30_batch12 api/v2/r30_batch13 api/v2/r30_batch14 api/v2/r30_batch15 api/v2/r30_batch16 core models/sql/r30_* tests/unit/test_rj_gamma_auth.py tests/r30_batch1 tests/r30_batch2 tests/r30_batch3 tests/r30_batch4 tests/r30_batch5 tests/r30_batch6 tests/r30_batch7 tests/r30_batch8 tests/r30_batch9 tests/r30_batch10 tests/r30_batch11 tests/r30_batch12 tests/r30_batch13 tests/r30_batch14 tests/r30_batch15 tests/r30_batch16
-
-      - name: Run FastAPI Auth & Feature Regression Suites with JSON Report
+      - name: Install locked FastAPI dependencies
         working-directory: servers/fastapi
         run: |
-          python - << 'EOF'
-          import json, subprocess, sys
-          targets = ["tests/unit/test_rj_gamma_auth.py"]
-          import pathlib
-          for p in sorted(pathlib.Path("tests").glob("r30_batch*")):
-              targets.append(str(p))
-          proc = subprocess.run([sys.executable, "-m", "pytest", *targets, "-v"], text=True, capture_output=True)
-          print(proc.stdout)
-          print(proc.stderr, file=sys.stderr)
-          import re
-          passed = sum(int(x) for x in re.findall(r"(\d+)\s+passed", proc.stdout))
-          failed = sum(int(x) for x in re.findall(r"(\d+)\s+failed", proc.stdout))
-          skipped = sum(int(x) for x in re.findall(r"(\d+)\s+skipped", proc.stdout))
-          errors = sum(int(x) for x in re.findall(r"(\d+)\s+error", proc.stdout))
-          report = {"summary": {"total": passed + failed + skipped + errors, "passed": passed, "failed": failed + errors, "skipped": skipped}}
-          pathlib.Path("ci-pytest-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-          sys.exit(proc.returncode)
-          EOF
+          uv sync --locked --dev
+          uv pip install --no-deps ../../vendor/wheels/en_core_web_sm-3.8.0-py3-none-any.whl
+
+      - name: Run Ruff lint gate
+        working-directory: servers/fastapi
+        shell: bash
+        run: |
+          shopt -s nullglob
+          uvx --from ruff==0.11.13 ruff check api/v2/rj_gamma_auth.py api/v2/r30_batch*/ core/ models/sql/r30_*.py tests/unit/test_rj_gamma_auth.py tests/unit/test_r30_runtime_controls.py tests/r30_batch*/
+
+      - name: Run FastAPI auth and feature regressions with a test report
+        working-directory: servers/fastapi
+        shell: bash
+        env:
+          APP_DATA_DIRECTORY: ${{ runner.temp }}/rj-gamma-app-data
+          TEMP_DIRECTORY: ${{ runner.temp }}/rj-gamma-temp
+          DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/rj-gamma-gate.db
+          DISABLE_ANONYMOUS_TELEMETRY: "true"
+          MEM0_TELEMETRY: "false"
+          DISABLE_IMAGE_GENERATION: "true"
+        run: |
+          shopt -s nullglob
+          uv run --locked python -m pytest tests/unit/test_rj_gamma_auth.py tests/unit/test_r30_runtime_controls.py tests/r30_batch*/ -o xfail_strict=true --junitxml=ci-pytest-report.xml -v
+          uv run --locked python - << 'PYTEST_REPORT'
+          import json
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          cases = list(ElementTree.parse("ci-pytest-report.xml").iter("testcase"))
+          counts = {"total": len(cases), "passed": 0, "failed": 0, "skipped": 0}
+          for case in cases:
+              if case.find("failure") is not None or case.find("error") is not None:
+                  counts["failed"] += 1
+              elif case.find("skipped") is not None:
+                  counts["skipped"] += 1
+              else:
+                  counts["passed"] += 1
+          Path("ci-pytest-report.json").write_text(json.dumps({"summary": counts}), encoding="utf-8")
+          PYTEST_REPORT
 
       - name: Validate JSON Test Report via Fail-Closed Policy Gate
         run: node scripts/ci/verify-pr-evidence.mjs --test-report servers/fastapi/ci-pytest-report.json

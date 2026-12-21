@@ -78,13 +78,17 @@ def test_tampered_and_expired_bearer_tokens_return_401() -> None:
     expired = issue_signed_bearer_token(
         actor_id="user-1", tenant_id="tenant-a", roles=["admin"], ttl_seconds=-10
     )
-    # Force expiry into the past by minting with ttl=1 and checking tampered issuer
+    r_expired = client.get("/protected/read", headers={"Authorization": f"Bearer {expired}"})
+    assert r_expired.status_code == 401
+    assert r_expired.json()["code"] == "UNAUTHENTICATED"
+    assert r_expired.headers["cache-control"] == "no-store"
+
     wrong_iss = issue_signed_bearer_token(
         actor_id="user-1", tenant_id="tenant-a", roles=["admin"], issuer="evil-issuer"
     )
     r_iss = client.get("/protected/read", headers={"Authorization": f"Bearer {wrong_iss}"})
     assert r_iss.status_code == 401
-    assert expired  # token minted cleanly
+    assert r_iss.json()["code"] == "UNAUTHENTICATED"
 
 
 def test_tenant_header_mismatch_and_tenant_param_mismatch_return_403() -> None:
