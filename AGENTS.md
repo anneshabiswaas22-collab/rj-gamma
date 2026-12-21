@@ -1,0 +1,8 @@
+# AGENTS.md — Standing Rules for Automated & Human Contributors
+
+1. **4-Layer Production Standard**: Every feature MUST ship all 4 vertical layers before completion: (1) SQLModel persistence & tenant-scoped indexes, (2) production domain logic with real HMAC-SHA256/AES-256-GCM crypto, optimistic locking, per-tenant isolation, and cascading deletes, (3) FastAPI v2 endpoints wired through `servers/fastapi/api/v2/rj_gamma_auth.py`, and (4) accessible Next.js UI components plus positive and negative regression tests.
+2. **Never Spoof Auth**: Never read raw `x-actor-roles`, `x-actor-permissions`, `x-actor-id`, or unverified `x-tenant-id` headers in API handlers. Always use `servers/fastapi/api/v2/rj_gamma_auth.py`.
+3. **Never Auto-Close Master Trackers**: NEVER write `Closes #1`, `Fixes #1`, `Closes #4`, `Fixes #4`, `Closes #5`, or `Fixes #5`. Always use `Part of #<tracker> (<FEATURE_IDs>)`.
+4. **Parallel Isolation**: Do not modify `servers/fastapi/api/main.py`, `servers/fastapi/api/middlewares.py`, or `servers/fastapi/services/database.py` for v2 features; mount routers in `servers/fastapi/api/v2/router.py` and register table init in `servers/fastapi/api/lifespan.py`.
+5. **Zero Hidden Failures**: Never commit `.skip`, `.only`, `pytest.mark.skip`, `continue-on-error: true` in required CI jobs, `TODO`/`FIXME` in newly added production lines, or hardcoded `/tmp/` / `/workspace/` paths.
+6. **Mandatory Verification Gate**: Run `ruff check`, `pytest`, `node --test`, and `node scripts/ci/verify-pr-evidence.mjs --test-report <report.json>` before committing. See `docs/engineering/verification.md`.

@@ -49,6 +49,7 @@ constraint-dependencies = [
 where = ["."]
 include = [
     "api*",
+    "core*",
     "enums*",
     "models*",
     "services*",
